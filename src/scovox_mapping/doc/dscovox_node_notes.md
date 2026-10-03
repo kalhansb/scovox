@@ -291,6 +291,29 @@ must NOT take mu_ themselves — std::shared_mutex is non-recursive
 so re-locking here would be UB.
 ```
 
+### dscovox-publish-tick-overrun
+
+**A tick due right after an overrun is skipped** — attached to `if (std::chrono::steady_clock::now() - pub_tick_end_ <` (line 296)
+
+```text
+The tick is O(fused voxels): publishFusedMap builds a whole-map
+ScovoxMap. At ~5M voxels it takes ~1.2 s, longer than the 1 s
+period, so the timer is due again the moment it returns. rclcpp's
+single-threaded executor runs every ready handle once per wait, so
+each round became one tick plus ONE binary per input, while each
+sender publishes at share_rate_hz (2 Hz). The reliable reader
+(scovox_bin_qos_depth 4000) absorbed the excess, and the fused map
+fell further behind its own robot all run: 4.5-20 min by the end
+of the g40ctl N=2 cells, 2026-10-03.
+
+A tick due less than a tenth of a period after the last one ended
+returns at once, and the queued binaries drain until the next one.
+A tick that ends a tenth of a period early never skips, so below
+the overrun size nothing changes. Above it the map publishes about
+every other period. Steady clock: the cost being bounded is wall
+time.
+```
+
 ## rclcpp::create_timer
 
 ### dscovox-fused-map-gated-on-pub-hz

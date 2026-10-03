@@ -290,6 +290,12 @@ public:
         std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::duration<double>(1.0 / pub_hz_)),
         [this] {
+          // Skip a tick due within a tenth of a period of the last one's end:
+          // back-to-back overrunning ticks starve binary ingest on this
+          // single-threaded executor. (notes: dscovox-publish-tick-overrun)
+          if (std::chrono::steady_clock::now() - pub_tick_end_ <
+              std::chrono::duration<double>(0.1 / pub_hz_))
+            return;
           std::shared_lock<std::shared_mutex> lk(mu_);
           maybePublishPointCloud();
           // Fused map for the planner; uses this tick's shared_lock (must not
@@ -309,6 +315,7 @@ public:
           RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000,
             "dscovox_diag: sources=%zu src_voxels=%zu fused_voxels=%zu",
             sources_.size(), ts, fc);
+          pub_tick_end_ = std::chrono::steady_clock::now();
         });
     }
 
@@ -1039,6 +1046,8 @@ private:
   std::string map_frame_;
   double min_occ_, sem_gate_;
   double pub_hz_;
+  // End of the last publish tick (steady clock); touched only from that timer.
+  std::chrono::steady_clock::time_point pub_tick_end_{};
   // Shared-ROI z-band ingest clip (map frame; min >= max = off). KEEP IN SYNC
   // with scovox_node share_roi_z_min/max + explo_planner roi_min_z/roi_max_z.
   double share_z_min_{0.0}, share_z_max_{0.0};
