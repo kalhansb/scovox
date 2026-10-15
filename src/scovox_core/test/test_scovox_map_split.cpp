@@ -887,7 +887,8 @@ TEST(ScovoxMapSplitFarSkip, InertUnlessEveryPreconditionHolds) {
 
 TEST(ScovoxMapSplitFarCarve, FarCarveBitIdenticalToFullWalk) {
   runFarCarveIdentity(/*band=*/0.0f);   // endpoint-only semantics (shipped)
-  runFarCarveIdentity(/*band=*/0.30f);  // band > trunc: exercises the max() arm
+  runFarCarveIdentity(/*band=*/0.15f);  // band == trunc: band rays keep the fast carve
+  runFarCarveIdentity(/*band=*/0.30f);  // band > trunc: band rays run the exact body
 }
 
 TEST(ScovoxMapSplitFarCarve, InertWhenSpaceCarving) {

@@ -477,13 +477,23 @@ class ScovoxMapSplit {
     // trunc` (the max() picks depth) and no carve window (`carve_band` is
     // depth). A windowed walk starts `max(carve_band, trunc)` short of the
     // hit, which is inside far_thr, so it has no far voxel to offer anyway.
+    //
+    // `back_reach <= trunc` keeps the walk's tail inside the radius. Sized
+    // from `trunc + h`, the radius is trunc/res + 2 voxels against a tail of
+    // trunc/res, so k_far, which rounds up to √3 voxels further out on a
+    // diagonal ray, stays inside it. A semantic band wider than trunc
+    // stretches the tail to sem_band_/res while the radius it sets is only
+    // sem_band_/res + 1.5, so the end of a diagonal ray can lie outside, where
+    // the fast path would carve a behind-surface voxel that the exact body
+    // refuses (sdf < 0). Those rays run the exact body throughout.
     const bool far_carve = far_voxel_fast_paths_
                         && !tparams.space_carving
                         && !carve_off          // far_skip owns those rays
                         && semsplit_.carveFrameOpen()
                         && semsplit_.params().batch_free_carve
                         && !windowed
-                        && depth >= trunc;
+                        && depth >= trunc
+                        && back_reach <= trunc;
     int64_t far_thr = 0;
     int64_t far_thr_sq = 0;
     if (far_skip || far_carve) {
