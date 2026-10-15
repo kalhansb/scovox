@@ -99,8 +99,8 @@ namespace scovox {
 ///     confidence factor, and both are >= 1.0 in every shipped config, no
 ///     increment can land in that dead band.
 ///   - **Stores clamp instead of wrapping.** `SemSplitMap::applyBetaSaturation`
-///     rescales both parameters — preserving `p_occ` — before a counter can
-///     reach the ceiling, so the clamp here is the backstop, not the mechanism.
+///     halves both parameters, keeping `p_occ` up to rounding, before a counter
+///     can reach the ceiling; the clamp here is the backstop, not the mechanism.
 ///
 /// One prior is out of reach: the calibrated `Beta(C·α₀, α₀)` ablation is
 /// α₀-scale (0.14 / 0.01), and holding those alongside the thousands of units
@@ -233,8 +233,8 @@ inline bool beta_lattice_exact(float x) noexcept {
 /// How many increments of `w` a parameter admits before it stops being exact —
 /// the storage ceiling under fixed point, and effectively unbounded under
 /// float. Reported rather than enforced: `applyBetaSaturation` halves both
-/// parameters well short of the ceiling, which preserves `p_occ` but does end
-/// the count identity for that voxel.
+/// parameters well short of the ceiling, which keeps `p_occ` up to rounding
+/// but ends the count identity for that voxel.
 /// Returns `infinity` when the parameter has no accumulation ceiling (float
 /// storage) and `0` when `w <= 0` admits no increments at all -- the two cases
 /// a single `0` sentinel used to conflate.

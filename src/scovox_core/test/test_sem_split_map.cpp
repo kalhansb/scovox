@@ -299,8 +299,8 @@ TEST(BetaCountStorage, IncrementsBelowHalfACountVanish) {
 TEST(BetaCountStorage, SaturationGuardKeepsCountersOffTheCeiling) {
   // applyBetaSaturation's u16 guard is unconditional -- evidence_saturation is
   // 0 here -- so a voxel observed far past the storage ceiling keeps taking
-  // evidence instead of pinning at BetaCount::kMax and going deaf. Halving is
-  // p_occ-preserving; that property is pinned by PriorAndPOccRoundTrip.
+  // evidence instead of pinning at BetaCount::kMax and going deaf. Halving
+  // keeps p_occ up to rounding; PriorAndPOccRoundTrip pins an exact case.
   scovox::SemSplitMap::Params p;
   p.resolution          = kRes;
   p.w_occ               = 500.0f;   // ~16 hits to cross the high-water mark

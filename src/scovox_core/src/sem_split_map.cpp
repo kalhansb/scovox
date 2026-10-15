@@ -1177,8 +1177,8 @@ void SemSplitMap::applyBetaSaturation(BetaVoxel* b) const {
   // Storage ceiling. Fixed-point counters clamp rather than wrap, so a voxel
   // that reaches BetaCount::kMax would stop accumulating on one side only and
   // drag p_occ with it. Halving both parameters well short of the ceiling
-  // keeps p_occ exact and buys another full range; this runs unconditionally,
-  // before the (opt-in) evidence_saturation cap below.
+  // keeps p_occ up to fixed-point rounding and buys another full range; this
+  // runs unconditionally, before the (opt-in) evidence_saturation cap below.
   // One halving always suffices: a store clamps at kMax, and kMax/2 is below
   // the mark, so this cannot loop.
   constexpr float kBetaU16HighWater = 0.9f * BetaCount::kMax;
