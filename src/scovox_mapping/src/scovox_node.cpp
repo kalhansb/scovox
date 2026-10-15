@@ -77,6 +77,10 @@ public:
     map_params_ = P;
     // Per-source fusion weight profiles (consulted only when fuse_lidar_rgbd_).
     buildFusionProfiles(P);
+    // After the profiles: the exact wire checks their kappa0 and spread.
+    // Only rolling mode has a wire, so a persistent node skips the checks
+    // and their warnings.
+    if (share_exact_ && mode_ == "rolling") configureExactWire();
     // Soft-probability (.topk) loader. Constructed here, after params, so it
     // captures the configured dir + class count; topk_->enabled() gates the
     // hot path in place of the old `!topk_probs_dir_.empty()` checks.
@@ -240,9 +244,10 @@ public:
         });
       RCLCPP_INFO(get_logger(),
         "share timer: ScovoxMapBinary coalesced at %.2f Hz (change_gate=%d "
-        "mode=%s heartbeat=%.1fs chunk=%d chunk_interleave=%d "
+        "exact=%d mode=%s heartbeat=%.1fs chunk=%d chunk_interleave=%d "
         "byte_budget=%lld z_band=[%.2f, %.2f]%s)",
-        share_rate_hz_, (int)share_change_gate_, share_gate_mode_.c_str(),
+        share_rate_hz_, (int)share_change_gate_, (int)share_exact_,
+        share_gate_mode_.c_str(),
         share_heartbeat_sec_, share_max_voxels_per_msg_,
         (int)share_chunk_interleave_,
         (long long)share_max_bytes_per_tick_, share_roi_z_min_,
@@ -355,8 +360,23 @@ public:
         sp.class_evidence_saturation, (int)sp.evict_by_confidence,
         (unsigned)sp.num_classes);
     }
+    if (bin_pub_) {
+      // One last publish on an orderly shutdown (SIGINT, SIGTERM or
+      // rclcpp::shutdown), so changes still waiting for the next tick are
+      // offered once more. It has to run in the pre-shutdown hook: the signal
+      // handler shuts the context down before spin() returns, and the
+      // publisher is unusable after that. Registered last, so the hook never
+      // sees a half-built node.
+      shutdown_ctx_ = get_node_base_interface()->get_context();
+      pre_shutdown_cb_ = shutdown_ctx_->add_pre_shutdown_callback(
+          [this] { finalBinaryPublish(); });
+    }
   }
   ~SCovoxNode() override {
+    // Unhook the final publish before any member it reads is destroyed. In
+    // main() the node is reset before rclcpp::shutdown(), so without this a
+    // later shutdown would call into a dead node.
+    if (shutdown_ctx_) shutdown_ctx_->remove_pre_shutdown_callback(pre_shutdown_cb_);
     // Join the diagnostic memlog worker (scheduleMemUsage) before any node
     // member is destroyed. The worker holds a shared_lock on map_mtx_ and
     // dereferences map_/split_map_/logger via the captured `this`; if it
@@ -443,18 +463,20 @@ private:
     P.carve_skip_occ_threshold = dp("carve_skip_occ_threshold", 0.0);  // <=0 = guard off (trust recent scan)
     P.batch_free_carve = dp("batch_free_carve", true);
     P.batch_hits = dp("batch_hits", true);
-    // Deposit rule, as one switch that sets the defaults of the six knobs
+    // Deposit rule, as one switch that sets the defaults of the seven knobs
     // below; each can still be set on its own and then wins.
     //   count (default)  a look's class share goes to its argmax, endpoint
     //                    and band looks each weigh a flat kappa0 of 1, the
-    //                    band deposits once per voxel per scan, and the class
-    //                    channel is uncapped, so cnt[k] is a number of looks.
+    //                    band deposits once per voxel per scan, and neither
+    //                    channel is capped, so cnt[k] and the Beta parameters
+    //                    are numbers of looks.
     //   soft             the posterior deposit: fractional shares of kappa0
     //                    2, weighted by p_occ, one band deposit per pixel,
-    //                    and a class cap that follows evidence_saturation.
-    // All six act on the class channel only. evidence_saturation also caps
-    // the Beta channel, so it is not part of the switch and keeps its own
-    // default either way.
+    //                    and an evidence cap of 1000 that the class channel
+    //                    follows.
+    // Six act on the class channel only. evidence_saturation also caps the
+    // Beta channel, so the two rules map occupancy alike only when it is set
+    // explicitly.
     {
       const std::string dr = dp("deposit_rule", std::string("count"));
       count_rule_ = (dr != "soft");
@@ -486,7 +508,7 @@ private:
       // uint16_t storage: an out-of-range request would otherwise wrap silently
       // (70000 → 4464, a far TIGHTER cap than asked for; -1 → 65535). Clamp to
       // the storable range and warn; 0 disables the cap, so negatives land there.
-      const int requested_sat = (int)dp("evidence_saturation", 1000);
+      const int requested_sat = (int)dp("evidence_saturation", count_rule_ ? 0 : 1000);
       const int sat = std::clamp(requested_sat, 0, 65535);
       if (requested_sat != sat) {
         RCLCPP_WARN(get_logger(),
@@ -794,6 +816,19 @@ private:
     // clipped and read as unknown to the planner.
     share_roi_z_min_ = dp("share_roi_z_min", 0.0);
     share_roi_z_max_ = dp("share_roi_z_max", 0.0);
+    // share_exact: ship the codec's revision-9 integer payload in place of the
+    // u8 / f32 one, and gate on the same integers. Every record then carries
+    // the counts the sender holds, so a receiver's replica holds the sender's
+    // records count for count whatever the tick (the floats it rebuilds from
+    // them can differ in the last bits from the sender's running sums). It
+    // needs every Dirichlet slot to be a whole number of looks; the
+    // constructor switches it off, naming the setting, when one is not.
+    // The Beta channel is always on its lattice, with one exception: at the
+    // 16-bit ceiling both Beta parameters are halved, which at w_free 0 leaves
+    // a_free below its prior, a record the integer payload cannot carry. A
+    // frame holding such a record is sent as f32, which carries the same
+    // values in more bytes. On by default; false = the rev 8 wire.
+    share_exact_ = dp("share_exact", true);
     // Step 12.10 (2026-05-09) — fused single-DDA ray walker. Default true.
     // Set false to fall back to the two-DDA split path for A/B parity testing.
     fused_walker_ = dp("fused_walker", true);
@@ -2382,8 +2417,54 @@ private:
     }
     return tau_memo_tau_;
   }
+  // share_exact: refuse the maps whose Dirichlet slots are not whole looks,
+  // and build the integer gate from the same thresholds the float gate reads.
+  void configureExactWire() {
+    scovox::ExactWireKnobs k;
+    k.count_rule = count_rule_;
+    k.binarize = gate_binarize_;
+    k.kappa0 = map_params_.kappa0;
+    k.fusion = fuse_lidar_rgbd_;
+    k.lidar_kappa0 = lidar_prof_.kappa0;
+    k.rgbd_kappa0 = rgbd_prof_.kappa0;
+    k.rgbd_kernel_radius = rgbd_prof_.kernel_radius;
+    k.inc_mode = map_params_.inc_mode;
+    k.hit_flat_share = map_params_.hit_flat_share;
+    k.class_cap = class_evidence_saturation_ >= 0.0
+                    ? class_evidence_saturation_
+                    : static_cast<double>(map_params_.evidence_saturation);
+    k.range_decay_length = map_params_.range_decay_length;
+    k.semantic_spread_radius = semantic_spread_radius_;
+    const auto blockers = scovox::exactWireBlockers(k);
+    if (!blockers.empty()) {
+      std::string why;
+      for (const auto& b : blockers) why += (why.empty() ? "" : "; ") + b;
+      RCLCPP_WARN(get_logger(),
+        "share_exact needs every Dirichlet slot to be a whole number of looks; "
+        "off because of: %s", why.c_str());
+      share_exact_ = false;
+      return;
+    }
+    if (map_params_.evidence_saturation > 0) {
+      RCLCPP_WARN(get_logger(),
+        "share_exact with evidence_saturation=%d: the cap rescales the Beta "
+        "parameters, so records stay exact but are no longer counts of looks, "
+        "and a fold of two capped maps is not the map of both robots' looks; "
+        "evidence_saturation 0 keeps them counts",
+        (int)map_params_.evidence_saturation);
+    }
+    if (share_gate_tau_ref_n_ > 0.0) {
+      RCLCPP_WARN(get_logger(),
+        "share_exact gates with a fixed tau; share_gate_tau_ref_n is ignored");
+    }
+    exact_gate_ = scovox::ExactGate(
+        share_gate_p_eps_, share_gate_evidence_rel_, share_gate_evidence_rel_dir_,
+        share_stateflip_p_occ_, gate_state_flip_, alpha_0_,
+        static_cast<float>(num_classes_ - scovox::K_TOP) * alpha_0_);
+  }
   bool betaChangedSinceEmit(const scovox::BetaVoxel& last,
                             const scovox::BetaVoxel& now) const {
+    if (share_exact_) return exact_gate_.beta(last, now);
     if (gate_state_flip_) {
       // OctoMap/MARBLE-equivalent baseline trigger: emit only when the
       // thresholded occupancy state flips. No evidence arm — accumulating
@@ -2399,6 +2480,7 @@ private:
   }
   bool dirChangedSinceEmit(const scovox::DirVoxel& last,
                            const scovox::DirVoxel& now) const {
+    if (share_exact_) return exact_gate_.dir(last, now);
     if (gate_state_flip_) {
       // Baseline trigger, semantic layer: argmax label flip only.
       return scovox::dominantClass(last, alpha_0_, (uint16_t)num_classes_) !=
@@ -2410,6 +2492,32 @@ private:
       if (now.cls[i] != last.cls[i]) return true;
     const float s0 = last.s_class();
     return (now.s_class() - s0) > (float)share_gate_evidence_rel_dir_ * s0;
+  }
+
+  // The pre-shutdown hook's body: one ordinary publishBinaryMap call, best
+  // effort. It runs on the signal-handling thread while the executor may still
+  // be running callbacks, so it takes the same unique lock as the share timer
+  // and the scan callbacks. publishBinaryMap sends nothing when no record is
+  // pending, so a node with nothing left to send stays silent. A crash or
+  // SIGKILL skips this, and a message the transport loses is not resent.
+  void finalBinaryPublish() {
+    if (!bin_pub_ || bin_pub_->get_subscription_count() == 0) return;
+    std::pair<size_t, double> sent;
+    {
+      scovox::MapWriteLock lock(map_mtx_);
+      sent = publishBinaryMap(lock.held());
+    }
+    if (sent.first == 0) return;
+    // A bounded wait for the reliable transport to deliver before the
+    // context goes down.
+    bool acked = false;
+    try {
+      acked = bin_pub_->wait_for_all_acked(std::chrono::seconds(1));
+    } catch (const std::exception&) {}
+    RCLCPP_INFO(get_logger(),
+      "shutdown: final ScovoxMapBinary publish, %zu records, %.3f MiB, %s",
+      sent.first, sent.second,
+      acked ? "acknowledged" : "not acknowledged within 1 s");
   }
 
   // MapWriteHeld, not MapLockHeld: this drains the touched-sets and writes
@@ -2510,9 +2618,10 @@ private:
     // evidence_saturation, so the scale is S_max/255². Cap disabled (0) →
     // evidence is unbounded, so fall back to f32 payloads (quant_step=0
     // sentinel — see binary_serializer.hpp).
-    frame.quant_step  = map_params_.evidence_saturation > 0
+    frame.quant_step  = (!share_exact_ && map_params_.evidence_saturation > 0)
         ? static_cast<float>(map_params_.evidence_saturation) / 65025.f
         : 0.f;
+    frame.exact       = share_exact_;
 
     const float beta_occ_prior = scovox::kBetaOccPrior;  // symmetric Beta(0.5,0.5)
     const float dir_other_prior =
@@ -2707,7 +2816,22 @@ private:
     // frame (the consumer always expects the LZ4 framing, so shipping a raw
     // blob would be undecodable).
     auto publish_frame = [&](const scovox::BinarySerializer::Frame& f) {
-      auto data = scovox::BinarySerializer::serialize(f, opts);
+      std::string data;
+      try {
+        data = scovox::BinarySerializer::serialize(f, opts);
+      } catch (const std::exception& e) {
+        if (!f.exact) throw;
+        // A Beta voxel halved at the storage ceiling: quant_step is 0 on the
+        // exact wire, so the fallback is the f32 payload, which carries the
+        // same values.
+        ++exact_f32_frames_;
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "share_exact: %s; sending this frame as f32 (%llu such frames so far)",
+          e.what(), (unsigned long long)exact_f32_frames_);
+        auto g = f;
+        g.exact = false;
+        data = scovox::BinarySerializer::serialize(g, opts);
+      }
       auto comp = scovox::ScovoxBinarySerializer::compressLZ4(data);
       if (comp.empty()) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
@@ -2784,6 +2908,7 @@ private:
       part.num_classes     = frame.num_classes;
       part.alpha_0         = frame.alpha_0;
       part.quant_step      = frame.quant_step;
+      part.exact           = frame.exact;
       part.fine_ratio_log2 = frame.fine_ratio_log2;
       size_t in_part = 0;
       auto flush = [&] {
@@ -3473,6 +3598,9 @@ private:
   std::string share_gate_mode_{"significance"};
   bool   gate_state_flip_{false};        // cached: mode starts with "state_flip"
   bool   gate_binarize_{false};          // cached: mode == "state_flip_binary"
+  bool   share_exact_{true};             // rev 9 integer payload + integer gate
+  scovox::ExactGate exact_gate_;         // built by configureExactWire
+  uint64_t exact_f32_frames_{0};         // exact frames sent as f32
   double share_gate_tau_ref_n_{0.0};     // >0 enables τ(n) shrink above this evidence
   double share_gate_tau_n_pow_{0.5};     // τ(n) exponent: 1 = 1/n, 0.5 = const-KL rate
   // gateTauEff one-entry memo (see its comment). -1 sentinel is unreachable as
@@ -3511,6 +3639,9 @@ private:
   std::unique_ptr<Bonxai::VoxelGrid<double>> gate_beta_t_;
   std::unique_ptr<Bonxai::VoxelGrid<double>> gate_dir_t_;
   rclcpp::TimerBase::SharedPtr bin_timer_;  // share_rate_hz publish timer
+  // Final-publish hook (rolling mode only); removed again in the destructor.
+  rclcpp::Context::SharedPtr shutdown_ctx_;
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_cb_;
   bool fused_walker_{true};       // Step 12.10 — single-DDA hit-ray walker
   // Semantic dataset priors. Defaults match SemSplitMap::Params; KITTI launches
   // override via num_classes:=20.

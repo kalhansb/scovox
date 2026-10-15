@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -14,6 +15,8 @@
 
 #include <bonxai/bonxai.hpp>
 
+#include "scovox/beta_voxel.hpp"
+#include "scovox/dir_voxel.hpp"
 #include "scovox/voxel.hpp"
 #include "scovox/uncertainty.hpp"
 
@@ -153,6 +156,123 @@ bool gateAndRefresh(std::optional<GateAcc>& gate, std::optional<StampAcc>& stamp
   if (stamps) stamps->setValue(c, t_now);
   return true;
 }
+
+// The change gate of the exact wire (share_exact): the significance and
+// state-flip tests evaluated on the integers the revision-9 payload carries,
+// so the decision to emit depends only on what the receiver can tell apart.
+// A Beta voxel is its two parameters in lattice steps, prior included; a Dir
+// voxel is its deposits above alpha_0 per slot and above the OTHER prior.
+// Ratios are compared cross-multiplied over kRatioDen, and evidence growth is
+// the evidence above the prior against what was last sent. Thresholds are
+// fixed at construction.
+// The settings under which a Dirichlet slot stops being alpha_0 plus a whole
+// number of looks. The revision-9 payload carries Dir counts in whole looks,
+// so any one of these would send every Dir-bearing frame as f32 while the
+// integer gate rounded away the fractions the f32 payload carries. The Beta
+// channel is not checked: its weights are snapped to the storage lattice.
+struct ExactWireKnobs {
+  bool   count_rule = true;
+  bool   binarize = false;              // state_flip_binary payload
+  double kappa0 = 1.0;
+  bool   fusion = false;                // the two per-source profiles below apply
+  double lidar_kappa0 = 1.0, rgbd_kappa0 = 1.0, rgbd_kernel_radius = 0.0;
+  int    inc_mode = 1;                  // 0 soft, 1 hard, 2 thresh
+  bool   hit_flat_share = true;
+  double class_cap = 0.0;               // resolved class_evidence_saturation
+  double range_decay_length = -1.0;
+  double semantic_spread_radius = 0.0;
+};
+
+inline std::vector<std::string> exactWireBlockers(const ExactWireKnobs& k) {
+  std::vector<std::string> out;
+  auto whole = [](double x) { return x >= 0.0 && std::fabs(x - std::nearbyint(x)) < 1e-6; };
+  if (k.binarize) out.emplace_back("share_gate_mode state_flip_binary (the payload is not a count)");
+  if (!k.count_rule) out.emplace_back("deposit_rule soft");
+  if (!whole(k.kappa0)) out.emplace_back("kappa0 not a whole number");
+  if (k.fusion && !whole(k.lidar_kappa0)) out.emplace_back("lidar_kappa0 not a whole number");
+  if (k.fusion && !whole(k.rgbd_kappa0)) out.emplace_back("rgbd_kappa0 not a whole number");
+  if (k.fusion && k.rgbd_kernel_radius > 0.0) out.emplace_back("rgbd_kernel_radius > 0 (weighted spread)");
+  if (k.inc_mode != 1) out.emplace_back("inc_mode not hard");
+  if (!k.hit_flat_share) out.emplace_back("hit_flat_share false");
+  if (k.class_cap > 0.0) out.emplace_back("a class-channel cap (class_evidence_saturation)");
+  if (k.range_decay_length > 0.0) out.emplace_back("range_decay_length > 0");
+  if (k.semantic_spread_radius > 0.0) out.emplace_back("semantic_spread_radius > 0 (weighted spread)");
+  return out;
+}
+
+struct ExactGate {
+  static constexpr long long kRatioDen = 1000000;
+
+  long long tau_q = 0, rel_beta_q = 0, rel_dir_q = 0, flip_q = kRatioDen / 2;
+  bool  state_flip = false;
+  float alpha_0 = 0.f, dir_other_prior = 0.f;
+
+  static long long ratio(double r) {
+    return std::llround(r * static_cast<double>(kRatioDen));
+  }
+  ExactGate() = default;
+  ExactGate(double tau, double rel_beta, double rel_dir, double flip_p_occ,
+            bool flip, float a0, float other_prior)
+      : tau_q(ratio(tau)), rel_beta_q(ratio(rel_beta)), rel_dir_q(ratio(rel_dir)),
+        flip_q(ratio(flip_p_occ)), state_flip(flip), alpha_0(a0),
+        dir_other_prior(other_prior) {}
+
+  struct BetaInts { long long occ, free; };
+  static BetaInts betaInts(const BetaVoxel& v) {
+    const double k = 1.0 / static_cast<double>(kBetaLatticeStep);
+    return {std::llround(static_cast<double>(v.a_occ) * k),
+            std::llround(static_cast<double>(v.a_free) * k)};
+  }
+  static long long betaPriorUnits() {
+    return std::llround(static_cast<double>(kBetaOccPrior + kBetaFreePrior) /
+                        static_cast<double>(kBetaLatticeStep));
+  }
+  // p_occ >= flip_p_occ, on the integers.
+  bool betaOcc(const BetaInts& b) const {
+    return b.occ * kRatioDen >= flip_q * (b.occ + b.free);
+  }
+  bool beta(const BetaVoxel& last, const BetaVoxel& now) const {
+    const BetaInts a = betaInts(last), b = betaInts(now);
+    if (state_flip) return betaOcc(a) != betaOcc(b);
+    const long long sa = a.occ + a.free, sb = b.occ + b.free;
+    // |occ_b/s_b - occ_a/s_a| > tau
+    const long long num = b.occ * sa - a.occ * sb;
+    if ((num < 0 ? -num : num) * kRatioDen > tau_q * sa * sb) return true;
+    const long long ea = sa - betaPriorUnits(), eb = sb - betaPriorUnits();
+    return (eb - ea) * kRatioDen > rel_beta_q * ea;
+  }
+
+  struct DirInts { long long n[K_TOP]; long long other, total; };
+  DirInts dirInts(const DirVoxel& v) const {
+    DirInts d;
+    d.other = std::llround(static_cast<double>(v.other()) -
+                           static_cast<double>(dir_other_prior));
+    d.total = d.other;
+    for (int i = 0; i < K_TOP; ++i) {
+      d.n[i] = std::llround(static_cast<double>(v.cnt[i]) - static_cast<double>(alpha_0));
+      d.total += d.n[i];
+    }
+    return d;
+  }
+  // dominantClass on the integers: the slot with the most deposits, the
+  // first of equals, vetoed by OTHER when it holds more.
+  static uint16_t dominant(const DirVoxel& v, const DirInts& d) {
+    uint16_t cls = kEmptySlot;
+    long long best = 0;
+    for (int i = 0; i < K_TOP; ++i) {
+      if (v.cls[i] == kEmptySlot) continue;
+      if (d.n[i] > best) { best = d.n[i]; cls = v.cls[i]; }
+    }
+    return d.other > best ? kEmptySlot : cls;
+  }
+  bool dir(const DirVoxel& last, const DirVoxel& now) const {
+    const DirInts a = dirInts(last), b = dirInts(now);
+    if (state_flip) return dominant(last, a) != dominant(now, b);
+    for (int i = 0; i < K_TOP; ++i)
+      if (now.cls[i] != last.cls[i]) return true;
+    return (b.total - a.total) * kRatioDen > rel_dir_q * a.total;
+  }
+};
 
 // Heartbeat re-emit sweep for the change-gate wire path (audit item 7 split
 // the last-emit timestamp out of the gate grids so it is allocated only when

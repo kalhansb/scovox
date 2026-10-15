@@ -880,11 +880,11 @@ so the contract is checked by the shipped gcc build rather than by a reader.
 | `resolution` | 0.10 | 360 |
 | `inner_bits` / `leaf_bits` / `dir_leaf_bits` | 2 / 3 / 2 | 361-362, 368 |
 | `w_free` / `w_occ` | 1.0 / 2.0 | 369 |
-| `kappa0` | 2.0 | 370 |
+| `kappa0` | 1.0 (count) / 2.0 (soft) | 370 |
 | `enable_tsdf` / `sdf_trunc_voxels` | true / 3 | 389-391 |
 | `semantic_occ_gate` | 0.5 | 396 |
 | `batch_hits` | true | 399 |
-| `evidence_saturation` | 1000 | 404 |
+| `evidence_saturation` | 0 (count) / 1000 (soft) | 404 |
 | `dirichlet_min_p_occ` | 0.5 | 413 |
 | `range_decay_length` | −1.0 | 415 |
 | `semantic_mode` | "dirichlet" | 418-421 |
@@ -892,7 +892,7 @@ so the contract is checked by the shipped gcc build rather than by a reader.
 | `semantic_evict_by_confidence` | false | 426 |
 | `semantic_spread_radius` | 0 | 427 |
 | `semantic_band_length` | 0.0 | 428 |
-| `semantic_band_require_occ` | true | 429 |
+| `semantic_band_require_occ` | false (count) / true (soft) | 429 |
 | `min_range` / `max_range` | 0.3 / 10.0 | 416 |
 
 **Node parameters** (`declareNodeParams`, selected): `base_frame` base_link,
@@ -917,8 +917,9 @@ reject gate (`:818-821`), `topk_probs_dir` (`:829`), `eviction_stats_csv`
 `evict_by_confidence`, `semantic_spread_radius`, `semantic_band_length`,
 `semantic_band_require_occ`, `num_classes`, `alpha_0`, `fused_walker` and the
 fine-band fields from node members. The `deposit_rule` parameter (`count`, the
-default, or `soft`) sets the defaults of `inc_mode`, `hit_flat_share`,
-`batch_band`, `semantic_band_require_occ` and `class_evidence_saturation`;
+default, or `soft`) sets the defaults of `kappa0`, `inc_mode`, `hit_flat_share`,
+`batch_band`, `semantic_band_require_occ`, `class_evidence_saturation` and
+`evidence_saturation`;
 each still wins when set on its own. **Not set anywhere in the node**:
 `ray_spread`, `far_voxel_fast_paths` — they stay at `SemSplitMap::Params` /
 `ScovoxMapSplit::Params` defaults.

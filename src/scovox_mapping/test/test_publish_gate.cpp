@@ -23,12 +23,15 @@
 #include <bonxai/bonxai.hpp>
 
 #include "scovox/beta_voxel.hpp"
+#include "scovox/dir_voxel.hpp"
 #include "scovox/node_utils.hpp"
 
 namespace {
 
 using Bonxai::CoordT;
 using scovox::BetaVoxel;
+using scovox::ExactWireKnobs;
+using scovox::exactWireBlockers;
 
 constexpr double kRes = 0.10;
 constexpr int kInnerBits = 2;
@@ -414,4 +417,104 @@ TEST(PublishPath, GatedEmitDropsUnchangedVoxelsButStillDrainsTheTouchedSet) {
   EXPECT_DOUBLE_EQ(*sacc.value({1, 0, 0}, false), 30.0);
 }
 
+// The exact wire's gate. At tau 0 / rel 0 it must emit on every change the
+// revision-9 payload can carry and on nothing else, including the growth the
+// float gate's p_occ test cannot see.
+constexpr uint16_t kClasses = 20;
+constexpr float kAlpha0 = 0.01f;
+
+scovox::ExactGate exactGate(double tau, double rel, bool flip = false) {
+  return scovox::ExactGate(tau, rel, rel, 0.5, flip, kAlpha0,
+                           (kClasses - scovox::K_TOP) * kAlpha0);
+}
+
+BetaVoxel counts(int hits, int misses, float w_occ = 1.5f, float w_free = 1.f) {
+  return beta(scovox::kBetaOccPrior + w_occ * hits,
+              scovox::kBetaFreePrior + w_free * misses);
+}
+
+scovox::DirVoxel dir(uint16_t cls, int looks, int other_looks = 0) {
+  scovox::DirVoxel v = scovox::defaultDirVoxel(kClasses, kAlpha0);
+  v.cls[0] = cls;
+  v.cnt[0] += looks;
+  v.s_total += looks + other_looks;
+  return v;
+}
+
+TEST(ExactGate, TauZeroRelZeroEmitsOnEveryLatticeChange) {
+  const auto g = exactGate(0.0, 0.0);
+  EXPECT_FALSE(g.beta(counts(3, 2), counts(3, 2)));
+  EXPECT_TRUE(g.beta(counts(3, 2), counts(4, 2)));
+  EXPECT_TRUE(g.beta(counts(3, 2), counts(3, 3)));
+  // Same p_occ, more evidence: invisible to the p_occ test, caught by growth.
+  EXPECT_TRUE(g.beta(counts(2, 2, 1.f), counts(4, 4, 1.f)));
+  EXPECT_FALSE(g.dir(dir(3, 5), dir(3, 5)));
+  EXPECT_TRUE(g.dir(dir(3, 5), dir(3, 6)));
+  EXPECT_TRUE(g.dir(dir(3, 5), dir(3, 5, 1)));
+  EXPECT_TRUE(g.dir(dir(3, 5), dir(4, 5)));
+}
+
+TEST(ExactGate, ThresholdsCompareOnIntegers) {
+  // tau 0.02: 30:70 -> 31:70 moves p_occ by 0.0068, 30:70 -> 33:70 by 0.0201.
+  const auto g = exactGate(0.02, 10.0);
+  EXPECT_FALSE(g.beta(counts(30, 70, 1.f), counts(31, 70, 1.f)));
+  EXPECT_TRUE(g.beta(counts(30, 70, 1.f), counts(33, 70, 1.f)));
+  // rel 0.5 on the evidence above the prior: 10 -> 15 is not more than half, 10 -> 16 is.
+  const auto r = exactGate(1.0, 0.5);
+  EXPECT_FALSE(r.beta(counts(5, 5, 1.f), counts(7, 8, 1.f)));
+  EXPECT_TRUE(r.beta(counts(5, 5, 1.f), counts(8, 8, 1.f)));
+  EXPECT_FALSE(r.dir(dir(3, 10), dir(3, 15)));
+  EXPECT_TRUE(r.dir(dir(3, 10), dir(3, 16)));
+}
+
+TEST(ExactGate, StateFlip) {
+  const auto g = exactGate(0.0, 0.0, true);
+  EXPECT_FALSE(g.beta(counts(1, 5), counts(2, 5)));   // free both times
+  EXPECT_TRUE(g.beta(counts(2, 4, 1.f), counts(4, 4, 1.f)));  // equal counts read occupied
+  EXPECT_FALSE(g.dir(dir(3, 5), dir(3, 9)));
+  EXPECT_TRUE(g.dir(dir(3, 5), dir(3, 5, 6)));   // OTHER takes the lead: no dominant class
+}
+
 }  // namespace
+
+TEST(ExactGate, CeilingHalvingGoesOutWithTheNextDeposit) {
+  // The storage ceiling halves both parameters; at w_free 0 that leaves a_free
+  // at a quarter, below its prior. Halving keeps p_occ exactly here and only
+  // lowers the evidence, and growth is tested one way, so the halving alone is
+  // not emitted; the voxel's next hit moves p_occ and sends the halved record.
+  const auto g = exactGate(0.0, 0.0);
+  const BetaVoxel before = beta(7380.5f, 0.5f);
+  const BetaVoxel after = beta(3690.25f, 0.25f);
+  EXPECT_FALSE(g.beta(before, after));
+  EXPECT_TRUE(g.beta(before, beta(3690.25f + 1.5f, 0.25f)));
+}
+
+TEST(ExactWireBlockers, CountMapPasses) {
+  EXPECT_TRUE(exactWireBlockers(ExactWireKnobs{}).empty());
+  ExactWireKnobs k;
+  k.kappa0 = 2.0;                        // a whole kappa0 is a whole look count
+  k.fusion = true;
+  EXPECT_TRUE(exactWireBlockers(k).empty());
+}
+
+TEST(ExactWireBlockers, EachFractionalKnobIsNamed) {
+  auto one = [](auto set) {
+    ExactWireKnobs k;
+    set(k);
+    return exactWireBlockers(k).size();
+  };
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.count_rule = false; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.binarize = true; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.kappa0 = 1.5; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.inc_mode = 0; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.inc_mode = 2; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.hit_flat_share = false; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.class_cap = 1000.0; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.range_decay_length = 5.0; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.semantic_spread_radius = 0.2; }), 1u);
+  // The per-source profiles count only when fusion uses them.
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.rgbd_kappa0 = 0.5; k.rgbd_kernel_radius = 0.4; }), 0u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.fusion = true; k.rgbd_kappa0 = 0.5; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.fusion = true; k.lidar_kappa0 = 1.25; }), 1u);
+  EXPECT_EQ(one([](ExactWireKnobs& k) { k.fusion = true; k.rgbd_kernel_radius = 0.4; }), 1u);
+}
