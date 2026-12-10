@@ -70,9 +70,13 @@ ros2 run scovox_mapping scovox_mapping_node --ros-args \
   --params-file $CFG/bunker_jetson.yaml
 ```
 
-That file already carries `input_pointcloud_topic: /hesai/points`,
-`imu_topic: /imu/data`, `base_frame: base_link` and `integration_frame: map`;
-add `-p` overrides only where your robot differs.
+That file carries `input_pointcloud_topic: /hesai/points`,
+`imu_topic: /imu/data`, `base_frame: base_link` and `integration_frame: map`,
+the names recorded on bunker for a bag. Look up your robot's own cloud topic,
+IMU topic and body frame as in
+[multi_robot_mapping.md](multi_robot_mapping.md#look-up-each-robots-names)
+and pass them with `-p` (`input_pointcloud_topic`, `imu_topic`,
+`base_frame`), even where they match.
 
 Start the merger in the same graph:
 
@@ -129,14 +133,20 @@ matching launch arguments before running it on hardware.
   `min_range`/`max_range` (cost vs. coverage), and `deskew_ref_frac` (0.5 when
   the localizer registers the raw sweep; 0.0 if it deskews itself). Leave the
   rest at the file's values.
-- **Two robots**: run a second mapper with `-r __ns:=/robot2
-  -r __node:=scovox_node`; every robot runs its own merger listing all peers,
-  e.g. `input_topics:=['/robot1/scovox_node/scovox_bin','/robot2/scovox_node/scovox_bin']`
-  (`scovox_mapping/config/dscovox_params.yaml` is the fleet-wide template).
+- **Two robots**: see [multi_robot_mapping.md](multi_robot_mapping.md).
+  Each robot needs its own namespace and its own `integration_frame`, every
+  merger lists both robots' delta topics, and the sensor topic and frame
+  names must be looked up on each robot.
 - **Vertical share band**: `share_roi_z_min`/`share_roi_z_max` on mapper (wire
   filter) and merger (ingest clip) crop what is *shared*, not the local map;
-  min >= max (the 0/0 default) disables. If set, the band must be a superset
-  of the planner's `roi_min_z`/`roi_max_z`.
+  min >= max (the 0/0 default) disables. The merger clip also applies to the
+  robot's own deltas, so it crops the fused map the planner reads. If set,
+  the band must be a superset of everywhere the planner's
+  `roi_min_z`/`roi_max_z` can sit; with `terrain_relative_z` that band moves
+  with the robot, so the share band must span the site's whole ground range
+  plus the planner band. The −0.5 … 2.0 in `config/scovox_robot_share.yaml`
+  and `dscovox_params.yaml` suits flat ground only: at the gt_map site, where
+  the ground runs from about z −6 to +8 m, leave it off.
 - `share_rate_hz > 0` moves delta publishing onto a timer and coalesces
   repeated writes of a voxel into one wire record; `bunker_jetson.yaml` ships
   2.0. `<= 0` publishes after every scan.
