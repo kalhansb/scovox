@@ -12,8 +12,8 @@ latched `ScovoxMap` topic. That fused topic is what the exploration planner
 consumes.
 
 ```
-/hesai/points ─┐
-/imu/data ─────┤ (deskew)
+<cloud topic> ─┐
+<IMU topic> ───┤ (deskew)
 TF map→sensor ─┴─> scovox_node ──/robot1/scovox_node/scovox_bin──> dscovox_node ──/robot1/dscovox_node/scovox──> explo_planner
   (localizer)      mode: rolling    (binary deltas, one per robot)   (merger)       (fused ScovoxMap, latched)
 ```
@@ -55,11 +55,13 @@ colcon build --symlink-install --packages-up-to scovox_mapping \
 
 ## Run
 
-`scovox_mapping/config/bunker_jetson.yaml` is the worked field example (Hesai
-LiDAR, external map-frame localizer). Note the package subdirectory: there is
-also an unrelated `scovox/config/` at the repo root that does not hold it.
-Start the mapper — **the namespace and node-name remaps are not optional**
-(see Notes):
+`scovox_mapping/config/bunker_jetson.yaml` holds the map settings
+(resolution, evidence, `mode: "rolling"`, `share_rate_hz`). It is in the
+package subdirectory; the `scovox/config/` at the repo root does not hold it.
+Its sensor topics and frames are not your robot's: set the values in
+[multi_robot_mapping.md §1](multi_robot_mapping.md#1-what-to-configure) and
+pass them with `-p`. Start the mapper. **The namespace and node-name remaps
+are required** (see Notes):
 
 ```bash
 source /home/jetsondevkit/hmr_explo/ws/install/setup.bash
@@ -67,16 +69,11 @@ CFG=$(ros2 pkg prefix scovox_mapping)/share/scovox_mapping/config
 
 ros2 run scovox_mapping scovox_mapping_node --ros-args \
   -r __ns:=/robot1 -r __node:=scovox_node \
-  --params-file $CFG/bunker_jetson.yaml
+  --params-file $CFG/bunker_jetson.yaml \
+  -p input_pointcloud_topic:=<cloud topic> -p base_frame:=<body frame> \
+  -p deskew_mode:=<on|off> -p imu_topic:=<IMU topic> \
+  -p deskew_ref_frac:=<0.0|0.5> -p min_range:=<m>
 ```
-
-That file carries `input_pointcloud_topic: /hesai/points`,
-`imu_topic: /imu/data`, `base_frame: base_link` and `integration_frame: map`,
-the names recorded on bunker for a bag. Look up your robot's own cloud topic,
-IMU topic and body frame as in
-[multi_robot_mapping.md](multi_robot_mapping.md#look-up-each-robots-names)
-and pass them with `-p` (`input_pointcloud_topic`, `imu_topic`,
-`base_frame`), even where they match.
 
 Start the merger in the same graph:
 
@@ -97,10 +94,9 @@ ros2 topic info -v /robot1/dscovox_node/scovox      # fused map, TRANSIENT_LOCAL
 
 `ros2 launch scovox_mapping dscovox_single_robot.launch.py` brings up the same
 mapper+merger pair correctly namespaced — use it as the wiring reference when
-the delta topic does not appear in your own bring-up. Its defaults target
-Ouster bag replay, not bunker (`cloud_topic:=/ouster/points`,
-`base_frame:=os_lidar`, `use_sim_time:=true`, `max_range:=40.0`), so pass the
-matching launch arguments before running it on hardware.
+the delta topic does not appear in your own bring-up. Its defaults are for a
+bag replay: on a robot pass `use_sim_time:=false` and your own `cloud_topic`,
+`imu_topic`, `base_frame`, `deskew_mode` and `min_range`.
 
 ## Notes
 
@@ -125,14 +121,11 @@ matching launch arguments before running it on hardware.
   every 30 s when this is miswired. Deltas produced while nothing is attached
   are discarded rather than buffered, but starting the merger late costs no
   map: a new subscriber triggers a full snapshot of the whole grid on connect.
-- **What to change for a new robot** (edit a copy of `bunker_jetson.yaml`):
-  `input_pointcloud_topic`, `imu_topic`, `base_frame` (ray-origin frame),
-  `integration_frame`/`map_frame` (the frame your localizer actually
-  publishes — with a map-frame localizer and no odom link, `integration_frame`
-  must be `map`), `resolution` (keep `downsample_voxel_size` equal to it),
-  `min_range`/`max_range` (cost vs. coverage), and `deskew_ref_frac` (0.5 when
-  the localizer registers the raw sweep; 0.0 if it deskews itself). Leave the
-  rest at the file's values.
+- **What to set for your robot**: the values in
+  [multi_robot_mapping.md §1](multi_robot_mapping.md#1-what-to-configure).
+  `integration_frame` must reach the cloud's frame through TF at scan time:
+  `map` for one robot, `<robot>_map` (an identity child of `map`) for two.
+  Leave the rest at the file's values.
 - **Two robots**: see [multi_robot_mapping.md](multi_robot_mapping.md).
   Each robot needs its own namespace and its own `integration_frame`, every
   merger lists both robots' delta topics, and the sensor topic and frame
